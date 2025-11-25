@@ -489,6 +489,34 @@ See [TRAINING.md](TRAINING.md) for detailed training instructions, including:
 - Weights & Biases integration
 - Configuration options
 
+## Evaluation
+
+Evaluate a trained checkpoint using the evaluation script:
+
+```bash
+python eval/eval_pag.py \
+    --checkpoint_path=ckpts/g4_bs32_lr1e-04_ep20_wd0.0/pag_net_best.pt \
+    --split=validation \
+    --batch_size=64 \
+    --image_root=/path/to/images
+```
+
+**Evaluation Metrics:**
+- **Grid Alignment IoU Loss**: Main metric (lower is better, 0.0 is perfect)
+  - Computes per-sample loss and reports mean, std, min, max
+  - Uses the same loss function as training for consistency
+- **Overlap Correlation**: Pearson correlation between predicted and target distributions
+- **Overlap MAE**: Mean absolute error between predictions and targets
+- **Overlap Cosine Similarity**: Cosine similarity between normalized distributions
+- **Top-1 Accuracy**: Percentage of samples where top predicted cell matches top target cell
+- **Top-k Accuracy**: Percentage of samples where top-k predicted cells overlap with top-k target cells
+
+The evaluation script automatically:
+- Detects `grid_size` from checkpoint metadata
+- Uses Grid Alignment IoU Loss (same as training)
+- Computes per-sample scores for detailed analysis
+- Reports comprehensive statistics
+
 ## License
 
 This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
