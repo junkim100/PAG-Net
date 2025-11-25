@@ -1,5 +1,5 @@
 [project]
-name = "pag-net"
+name = "PAG-Net"
 version = "0.1.0"
 description = "PAG-Net: A lightweight Guide Network for spatial localization."
 readme = "README.md"

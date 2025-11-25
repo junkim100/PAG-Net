@@ -1033,6 +1033,7 @@ def train(
                         {
                             "epoch": current_epoch_progress,
                             "model_state_dict": model_state,
+                            "grid_size": grid_size,  # Save grid_size for inference
                             "train_metrics": {
                                 "loss": total_loss / num_batches,
                                 **train_acc_metrics,
@@ -1051,6 +1052,7 @@ def train(
                             {
                                 "epoch": current_epoch_progress,
                                 "model_state_dict": model_state,
+                                "grid_size": grid_size,  # Save grid_size for inference
                                 "train_metrics": best_train_metrics,
                                 "val_metrics": best_val_metrics,
                                 "combined_metric": best_metric,
