@@ -251,7 +251,7 @@ Conv2d(768 → 768, kernel_size=1)
 
 **Why this component?**
 - **Problem**: Cosine similarities are small values (typically -1 to 1)
-- **Need**: Logits for binary cross-entropy loss need larger range (ideally unbounded)
+- **Need**: Logits need larger range for effective training with sigmoid activation
 - **Solution**: Learnable temperature scales similarities to appropriate logit range
 
 **Why learnable (not fixed)?**
@@ -300,9 +300,68 @@ Conv2d(768 → 768, kernel_size=1)
 **Output**: `[B, 16]`
 
 **Why flatten?**
-- Standard format for loss computation (BCEWithLogitsLoss expects 1D logits)
+- Standard format for loss computation
 - Each of the 16 values corresponds to one cell in the 4×4 grid
 - Enables direct comparison with ground truth targets (also flattened)
+
+---
+
+## Loss Function: Grid Alignment IoU Loss (GA-IoU Loss)
+
+PAG-Net uses **Grid Alignment IoU Loss** (GA-IoU Loss) to train the model. This loss measures how well the predicted probability distribution aligns with the expected normalized IoU (Intersection over Union) distribution from bounding box overlap.
+
+### Loss Computation
+
+![Grid Alignment IoU Loss Visualization](loss_img.png)
+
+The loss function works as follows:
+
+1. **Convert logits to probabilities**: Apply sigmoid to model outputs
+   ```python
+   probs = sigmoid(logits)  # [B, grid_size * grid_size]
+   ```
+
+2. **Compute expected distribution from bounding box**:
+   - For each grid cell, calculate IoU with the ground truth bounding box
+   - IoU = `intersection_area / (cell_area + bbox_area - intersection_area)`
+   - Normalize IoU values to sum to 1.0 (probability distribution)
+   ```python
+   expected_probs = normalize_iou_distribution(bbox, grid_size)  # [B, grid_size * grid_size]
+   ```
+
+3. **Compute mean squared error**:
+   ```python
+   loss = mean((probs - expected_probs)²)
+   ```
+
+### Why This Loss?
+
+**Alignment with evaluation metric**: The loss directly optimizes for the same metric used during evaluation (Grid Alignment IoU Loss), ensuring training and evaluation objectives are aligned.
+
+**Handles multi-cell bounding boxes**: When a bounding box spans multiple grid cells, the loss encourages the model to predict probabilities proportional to the IoU overlap in each cell, rather than using binary classification.
+
+**Normalized distribution**: By normalizing the IoU values to sum to 1.0, we treat the problem as predicting a probability distribution over grid cells, which is more appropriate for localization tasks.
+
+**Interpretability**: The loss directly measures how well the predicted spatial distribution matches the ground truth spatial distribution, making it easy to understand model performance.
+
+### Mathematical Formulation
+
+Given:
+- **Predicted logits**: `logits ∈ ℝ^(B×N)` where N = grid_size²
+- **Ground truth bounding box**: `bbox = [x, y, w, h]` (normalized coordinates)
+
+The loss is computed as:
+
+```
+probs = sigmoid(logits)
+expected_probs = normalize(IoU(bbox, grid_cells))
+loss = mean((probs - expected_probs)²)
+```
+
+Where:
+- `IoU(bbox, grid_cells)` computes IoU between bbox and each grid cell
+- `normalize()` ensures the distribution sums to 1.0
+- Lower loss indicates better alignment (0.0 = perfect alignment)
 
 ---
 
