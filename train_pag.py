@@ -14,12 +14,25 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from PIL import Image
+
+# Import ImageFile to ensure it's available for PIL operations in multiprocessing contexts
+try:
+    from PIL import ImageFile
+
+    # Enable loading truncated images
+    ImageFile.LOAD_TRUNCATED_IMAGES = True
+except ImportError:
+    # ImageFile may not be available in all PIL/Pillow versions
+    # This is not critical, but some features may not work
+    ImageFile = None
+
 from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import DataLoader, Dataset
 from torch.utils.data.distributed import DistributedSampler
@@ -131,7 +144,7 @@ class VisualCoTDataset(Dataset):
 
     def _load_image(self, sample: VisualCoTSample):
         """Load image from disk or return placeholder."""
-        from PIL import Image
+        # PIL.Image is imported at module level to avoid multiprocessing issues
 
         if self.image_root:
             # Try multiple candidate paths
@@ -268,6 +281,42 @@ def _generate_run_name(
     return "_".join(parts)
 
 
+def grid_alignment_iou_loss(
+    logits: torch.Tensor, targets: torch.Tensor, eps: float = 1e-8
+) -> torch.Tensor:
+    """Compute Grid Alignment IoU Loss (GA-IoU Loss).
+
+    This loss measures how well predicted probabilities align with the expected
+    normalized IoU distribution from bounding box overlap.
+
+    Process:
+    1. Convert logits to probabilities using sigmoid
+    2. Normalize targets to sum to 1.0 (probability distribution)
+    3. Compute MSE: mean((predicted_probs - normalized_targets)^2)
+
+    Args:
+        logits: Predicted logits [B, grid_size * grid_size]
+        targets: Target overlap values [B, grid_size * grid_size] (IoU or overlap percentages)
+        eps: Numerical stability constant
+
+    Returns:
+        Loss scalar tensor (lower is better, 0.0 is perfect alignment)
+    """
+    # Convert logits to probabilities
+    probs = torch.sigmoid(logits)  # [B, grid_size * grid_size]
+
+    # Normalize targets to probability distribution (sum to 1.0)
+    # This converts overlap percentages/IoU values to a normalized distribution
+    target_sums = targets.sum(dim=1, keepdim=True)  # [B, 1]
+    normalized_targets = targets / (target_sums + eps)  # [B, grid_size * grid_size]
+
+    # Compute MSE: mean squared difference between probabilities and normalized targets
+    squared_diffs = (probs - normalized_targets) ** 2  # [B, grid_size * grid_size]
+    loss = squared_diffs.mean()  # Scalar
+
+    return loss
+
+
 def compute_accuracy(logits: torch.Tensor, targets: torch.Tensor) -> dict[str, float]:
     """Compute accuracy metrics for grid predictions.
 
@@ -347,12 +396,20 @@ def compute_accuracy(logits: torch.Tensor, targets: torch.Tensor) -> dict[str, f
 def validate(
     model: nn.Module,
     dataloader: DataLoader,
-    criterion: nn.Module,
+    criterion: Callable[[torch.Tensor, torch.Tensor], torch.Tensor],
     device: torch.device,
     use_deepspeed: bool = False,
     is_distributed: bool = False,
 ) -> dict[str, float]:
     """Run validation and return metrics.
+
+    Args:
+        model: PAG-Net model
+        dataloader: Validation dataloader
+        criterion: Loss function (Grid Alignment IoU Loss)
+        device: Device to run on
+        use_deepspeed: Whether using DeepSpeed
+        is_distributed: Whether using distributed training
 
     Returns:
         Dictionary with validation metrics: loss, overlap_corr, overlap_mae, overlap_cosine, top1_acc, topk_acc
@@ -623,6 +680,37 @@ def train(
         val_samples, processor, grid_size=grid_size, image_root=image_root
     )
 
+    # Worker initialization function to ensure PIL is properly initialized in each worker
+    def worker_init_fn(worker_id: int) -> None:
+        """Initialize worker process - ensures PIL is properly imported.
+
+        This is necessary because DataLoader workers spawn new processes that
+        need to re-import all modules. PIL/Pillow can have issues with
+        multiprocessing if not properly initialized in each worker.
+        """
+        # Import PIL at worker initialization to avoid multiprocessing issues
+        try:
+            # Import Image first (most important)
+            import PIL.Image
+
+            # Try to import ImageFile (may not be available in all PIL versions)
+            try:
+                from PIL import ImageFile
+
+                # Enable loading truncated images
+                ImageFile.LOAD_TRUNCATED_IMAGES = True
+            except ImportError:
+                # ImageFile is optional, continue without it
+                pass
+        except ImportError as e:
+            # If PIL import fails, this is a critical error
+            import sys
+            import traceback
+
+            print(f"Worker {worker_id}: Critical PIL import error:", file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            raise
+
     # Setup distributed samplers if using multi-GPU
     if is_distributed:
         train_sampler = DistributedSampler(
@@ -651,6 +739,7 @@ def train(
         collate_fn=collate_fn,
         num_workers=2,
         pin_memory=True if device.type == "cuda" else False,
+        worker_init_fn=worker_init_fn,
     )
 
     val_dataloader = DataLoader(
@@ -661,6 +750,7 @@ def train(
         collate_fn=collate_fn,
         num_workers=2,
         pin_memory=True if device.type == "cuda" else False,
+        worker_init_fn=worker_init_fn,
     )
 
     # Initialize model
@@ -670,8 +760,17 @@ def train(
     model.to(device)
     model.train()  # Set to train mode (downsampler needs gradients)
 
-    # Loss and optimizer
-    criterion = nn.BCEWithLogitsLoss()
+    # Loss function: Grid Alignment IoU Loss (GA-IoU Loss)
+    # It measures alignment between predicted probabilities and the normalized IoU distribution from bounding box overlap.
+    #
+    # The loss:
+    # 1. Converts logits to probabilities using sigmoid
+    # 2. Normalizes targets to sum to 1.0 (probability distribution)
+    # 3. Computes MSE: mean((predicted_probs - normalized_targets)^2)
+    #
+    # Lower loss is better (0.0 is perfect alignment).
+    def criterion(logits: torch.Tensor, targets: torch.Tensor) -> torch.Tensor:
+        return grid_alignment_iou_loss(logits, targets)
 
     # Setup DeepSpeed or standard optimizer
     # Only optimize trainable parameters (adapter + logit_scale), not frozen CLIP weights
@@ -1045,27 +1144,61 @@ def train(
                         checkpoint_file,
                     )
 
-                    # Always save best checkpoint separately for easy access
+                    # Always create/update symbolic link to best checkpoint for easy access
+                    # This saves disk space by not duplicating the checkpoint file
                     if is_best:
                         best_checkpoint_file = checkpoint_path / "pag_net_best.pt"
-                        torch.save(
-                            {
-                                "epoch": current_epoch_progress,
-                                "model_state_dict": model_state,
-                                "grid_size": grid_size,  # Save grid_size for inference
-                                "train_metrics": best_train_metrics,
-                                "val_metrics": best_val_metrics,
-                                "combined_metric": best_metric,
-                            },
-                            best_checkpoint_file,
-                        )
-                        logger.info(
-                            "Saved best checkpoint to %s (combined_metric=%.4f, train_corr=%.4f, val_corr=%.4f)",
-                            best_checkpoint_file,
-                            best_metric,
-                            best_train_metrics["overlap_corr"],
-                            best_val_metrics["overlap_corr"],
-                        )
+                        # Remove existing symlink or file if it exists
+                        if (
+                            best_checkpoint_file.exists()
+                            or best_checkpoint_file.is_symlink()
+                        ):
+                            try:
+                                best_checkpoint_file.unlink()
+                            except Exception as e:
+                                logger.warning(
+                                    "Failed to remove existing best checkpoint link/file: %s",
+                                    e,
+                                )
+
+                        # Create symbolic link pointing to the actual best checkpoint file
+                        # Use relative path so the symlink works even if the directory is moved
+                        try:
+                            checkpoint_file_rel = checkpoint_file.relative_to(
+                                checkpoint_path
+                            )
+                            best_checkpoint_file.symlink_to(checkpoint_file_rel)
+                            logger.info(
+                                "Created symlink: %s -> %s (combined_metric=%.4f, train_corr=%.4f, val_corr=%.4f)",
+                                best_checkpoint_file,
+                                checkpoint_file_rel,
+                                best_metric,
+                                best_train_metrics["overlap_corr"],
+                                best_val_metrics["overlap_corr"],
+                            )
+                        except OSError as e:
+                            # Fallback: if symlink creation fails (e.g., on Windows without admin),
+                            # save a copy instead
+                            logger.warning(
+                                "Failed to create symlink (may need admin on Windows), saving copy instead: %s",
+                                e,
+                            )
+                            torch.save(
+                                {
+                                    "epoch": current_epoch_progress,
+                                    "model_state_dict": model_state,
+                                    "grid_size": grid_size,
+                                    "train_metrics": best_train_metrics,
+                                    "val_metrics": best_val_metrics,
+                                    "combined_metric": best_metric,
+                                },
+                                best_checkpoint_file,
+                            )
+                            logger.info(
+                                "Saved best checkpoint copy to %s (combined_metric=%.4f)",
+                                best_checkpoint_file,
+                                best_metric,
+                            )
 
                     # Add to checkpoint history
                     checkpoint_history.append((combined_metric, checkpoint_file))
